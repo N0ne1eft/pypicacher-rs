@@ -41,3 +41,26 @@ connect_timeout = "30s"
 read_timeout = "60s"
 
 log_level = "info"
+
+# Optional additional named indexes served at /<name>/simple/
+# (while the default index above remains served at /simple/).
+# Each named index inherits global proxy, TLS, timeout, allowed_upstream_hosts,
+# and index_ttl settings unless overridden below.
+#
+# [indexes.pytorch-cu124]
+# upstream = "https://download.pytorch.org/whl/cu124/"
+# # index_ttl = "5m"
+#
+# [indexes.testpypi]
+# upstream = "https://test.pypi.org/simple/"
+# # upstream_packages_url is auto-detected as https://test-files.pythonhosted.org/packages/
+#
+# [indexes.internal]
+# upstream = "https://pypi.corp.lan/simple/"
+# upstream_packages_url = "https://files.corp.lan/packages/"
+# allowed_upstream_hosts = ["cdn.corp.lan:8443"]
+# upstream_proxy = "none" # bypass global proxy for internal network
+# ca_cert = "/etc/ssl/certs/corp-internal-ca.pem"
+# index_ttl = "30s"
+# connect_timeout = "10s"
+# read_timeout = "30s"

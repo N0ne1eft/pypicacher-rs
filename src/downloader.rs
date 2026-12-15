@@ -130,17 +130,15 @@ pub struct DownloadManager {
     in_flight: Mutex<HashMap<String, Arc<InFlightDownload>>>,
     next_id: std::sync::atomic::AtomicU64,
     cache: Arc<DiskCache>,
-    upstream: UpstreamClients,
     metrics: Arc<Metrics>,
 }
 
 impl DownloadManager {
-    pub fn new(cache: Arc<DiskCache>, upstream: UpstreamClients, metrics: Arc<Metrics>) -> Arc<Self> {
+    pub fn new(cache: Arc<DiskCache>, metrics: Arc<Metrics>) -> Arc<Self> {
         Arc::new(Self {
             in_flight: Mutex::new(HashMap::new()),
             next_id: std::sync::atomic::AtomicU64::new(1),
             cache,
-            upstream,
             metrics,
         })
     }
@@ -156,11 +154,13 @@ impl DownloadManager {
         cache_key: String,
         upstream_url: Url,
         filename: String,
+        upstream: UpstreamClients,
     ) -> DownloadOutcome {
         let (handle, reader_guard, coalesced) = self.acquire_or_spawn(
             cache_key.clone(),
             upstream_url.clone(),
             filename.clone(),
+            upstream.clone(),
         );
 
         let mut progress_rx = handle.progress_rx.clone();
@@ -244,7 +244,7 @@ impl DownloadManager {
                     }
                 } else {
                     // Another coalesced caller already took the direct stream; perform a direct passthrough.
-                    self.direct_passthrough(upstream_url).await
+                    self.direct_passthrough(upstream_url, upstream).await
                 }
             }
             DownloadPhase::UpstreamNonOk {
@@ -261,8 +261,12 @@ impl DownloadManager {
         }
     }
 
-    async fn direct_passthrough(&self, upstream_url: Url) -> DownloadOutcome {
-        let resp = match self.upstream.package_client.get(upstream_url).send().await {
+    async fn direct_passthrough(
+        &self,
+        upstream_url: Url,
+        upstream: UpstreamClients,
+    ) -> DownloadOutcome {
+        let resp = match upstream.package_client.get(upstream_url).send().await {
             Ok(r) => r,
             Err(err) => return DownloadOutcome::Error(format!("upstream request failed: {err}")),
         };
@@ -305,6 +309,7 @@ impl DownloadManager {
         cache_key: String,
         upstream_url: Url,
         filename: String,
+        upstream: UpstreamClients,
     ) -> (Arc<InFlightDownload>, ReaderGuard, bool) {
         let mut map = self.in_flight.lock();
         if let Some(existing) = map.get(&cache_key) {
@@ -335,7 +340,14 @@ impl DownloadManager {
         let handle_for_task = Arc::clone(&handle);
         tokio::spawn(async move {
             manager
-                .run_download(cache_key, upstream_url, filename, handle_for_task, progress_tx)
+                .run_download(
+                    cache_key,
+                    upstream_url,
+                    filename,
+                    upstream,
+                    handle_for_task,
+                    progress_tx,
+                )
                 .await;
         });
 
@@ -367,11 +379,12 @@ impl DownloadManager {
         cache_key: String,
         upstream_url: Url,
         filename: String,
+        upstream: UpstreamClients,
         handle: Arc<InFlightDownload>,
         progress_tx: watch::Sender<DownloadPhase>,
     ) {
         // 1. Send upstream GET request (cancellable if all waiting clients disconnect).
-        let send_fut = self.upstream.package_client.get(upstream_url.clone()).send();
+        let send_fut = upstream.package_client.get(upstream_url.clone()).send();
         tokio::pin!(send_fut);
 
         let resp = loop {

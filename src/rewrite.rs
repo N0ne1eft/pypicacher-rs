@@ -148,6 +148,8 @@ pub fn negotiate_simple_format(accept_header: Option<&str>) -> SimpleFormat {
 
 /// Manages deterministic, SSRF-safe mapping between upstream package URLs and proxy paths.
 pub struct UrlMapper {
+    /// Route prefix for rewritten links (`""` for default index, `"/<name>"` for named indexes).
+    route_prefix: String,
     upstream_packages_url: Option<Url>,
     /// Allowed exact `host:port` authorities (including dynamically discovered upstream link hosts).
     allowed_authorities: RwLock<HashSet<(String, u16)>>,
@@ -163,6 +165,22 @@ impl UrlMapper {
         upstream_packages_url: Option<Url>,
         extra_allowed_hosts: &[String],
     ) -> Self {
+        Self::with_route_prefix("", upstream_index, upstream_packages_url, extra_allowed_hosts)
+    }
+
+    pub fn with_route_prefix(
+        route_prefix: &str,
+        upstream_index: &Url,
+        upstream_packages_url: Option<Url>,
+        extra_allowed_hosts: &[String],
+    ) -> Self {
+        let trimmed = route_prefix.trim().trim_matches('/');
+        let normalized_prefix = if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("/{trimmed}")
+        };
+
         let mut allowed_authorities = HashSet::new();
         let mut allowed_any_port_hosts = HashSet::new();
         let mut allow_all_hosts = false;
@@ -191,6 +209,7 @@ impl UrlMapper {
         }
 
         Self {
+            route_prefix: normalized_prefix,
             upstream_packages_url,
             allowed_authorities: RwLock::new(allowed_authorities),
             allowed_any_port_hosts,
@@ -226,7 +245,7 @@ impl UrlMapper {
     }
 
     /// Rewrites an upstream package link (absolute or relative to `base_url`) into a
-    /// root-relative proxy URL (`/packages/...` or `/proxy/{scheme}/{authority}/...`).
+    /// root-relative proxy URL (`[/{index}]/packages/...` or `[/{index}]/proxy/{scheme}/{authority}/...`).
     pub fn rewrite_file_url(&self, raw_url: &str, base_url: &Url) -> Option<String> {
         let resolved = base_url.join(raw_url.trim()).ok()?;
         if !matches!(resolved.scheme(), "http" | "https") {
@@ -237,12 +256,16 @@ impl UrlMapper {
         let mut rewritten = if let Some(ref pkg_base) = self.upstream_packages_url {
             if same_origin(pkg_base, &resolved) && resolved.path().starts_with(pkg_base.path()) {
                 let suffix = &resolved.path()[pkg_base.path().len()..];
-                format!("/packages/{}", suffix.trim_start_matches('/'))
+                format!(
+                    "{}/packages/{}",
+                    self.route_prefix,
+                    suffix.trim_start_matches('/')
+                )
             } else {
-                build_proxy_path(&resolved)?
+                build_proxy_path(&self.route_prefix, &resolved)?
             }
         } else {
-            build_proxy_path(&resolved)?
+            build_proxy_path(&self.route_prefix, &resolved)?
         };
 
         if let Some(query) = resolved.query() {
@@ -256,7 +279,7 @@ impl UrlMapper {
         Some(rewritten)
     }
 
-    /// Resolves a client request to `/packages/{path}` back to the upstream package URL.
+    /// Resolves a client request to `[/{index}]/packages/{path}` back to the upstream package URL.
     pub fn resolve_packages_path(
         &self,
         path: &str,
@@ -266,15 +289,18 @@ impl UrlMapper {
         let Some(ref pkg_base) = self.upstream_packages_url else {
             return Err(RewriteError::PackagesBaseNotConfigured);
         };
-        let mut url = pkg_base.clone();
         let clean_path = path.trim_start_matches('/');
+        if clean_path.is_empty() {
+            return Err(RewriteError::InvalidPath);
+        }
+        let mut url = pkg_base.clone();
         let base_path = pkg_base.path().trim_end_matches('/');
         url.set_path(&format!("{base_path}/{clean_path}"));
         url.set_query(query);
         Ok(url)
     }
 
-    /// Resolves a client request to `/proxy/{scheme}/{encoded_authority}/{path}` back to the
+    /// Resolves a client request to `[/{index}]/proxy/{scheme}/{encoded_authority}/{path}` back to the
     /// upstream URL after validating SSRF allowlist rules.
     pub fn resolve_proxy_path(
         &self,
@@ -305,6 +331,9 @@ impl UrlMapper {
         }
 
         let clean_path = path.trim_start_matches('/');
+        if clean_path.is_empty() {
+            return Err(RewriteError::InvalidPath);
+        }
         let raw = format!("{scheme}://{authority}/{clean_path}");
         let mut url =
             Url::parse(&raw).map_err(|e| RewriteError::InvalidUrl(e.to_string()))?;
@@ -331,7 +360,7 @@ fn same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-fn build_proxy_path(url: &Url) -> Option<String> {
+fn build_proxy_path(route_prefix: &str, url: &Url) -> Option<String> {
     let host = url.host_str()?;
     let authority = match url.port() {
         Some(port) => format!("{host}:{port}"),
@@ -339,7 +368,12 @@ fn build_proxy_path(url: &Url) -> Option<String> {
     };
     let encoded_authority = utf8_percent_encode(&authority, AUTHORITY_ENCODE_SET);
     let path = url.path().trim_start_matches('/');
-    Some(format!("/proxy/{}/{}/{}", url.scheme(), encoded_authority, path))
+    Some(format!(
+        "{route_prefix}/proxy/{}/{}/{}",
+        url.scheme(),
+        encoded_authority,
+        path
+    ))
 }
 
 fn validate_relative_path(path: &str) -> Result<(), RewriteError> {
@@ -708,5 +742,53 @@ mod tests {
         assert!(out.contains(r#"<!-- <a href="https://files.pythonhosted.org/packages/ignored.whl">ignored</a> -->"#));
         assert!(out.contains(r#"<a href="/packages/aa/bb/demo-1.0.whl#sha256=abc" data-requires-python="&gt;=3.8" data-core-metadata="sha256=def">demo-1.0.whl</a>"#));
         assert!(out.contains(r#"<A data-yanked="bad > 1" HREF='/proxy/https/pypi.org/tarballs/demo-1.0.tar.gz?x=1&amp;y=2#sha256=999'>demo-1.0.tar.gz</A>"#));
+    }
+
+    #[test]
+    fn test_url_mapper_with_route_prefix() {
+        let upstream = Url::parse("https://download.pytorch.org/whl/cu124/").unwrap();
+        let packages = Url::parse("https://cdn.pytorch.org/packages/").unwrap();
+        let mapper = UrlMapper::with_route_prefix("/pytorch", &upstream, Some(packages), &[]);
+        let base = Url::parse("https://download.pytorch.org/whl/cu124/torch/").unwrap();
+
+        let pkg_link = mapper
+            .rewrite_file_url(
+                "https://cdn.pytorch.org/packages/torch-2.5.0%2Bcu124.whl#sha256=aaa",
+                &base,
+            )
+            .unwrap();
+        assert_eq!(
+            pkg_link,
+            "/pytorch/packages/torch-2.5.0%2Bcu124.whl#sha256=aaa"
+        );
+
+        let proxy_link = mapper
+            .rewrite_file_url("/whl/cu124/torch-2.5.0%2Bcu124.whl", &base)
+            .unwrap();
+        assert_eq!(
+            proxy_link,
+            "/pytorch/proxy/https/download.pytorch.org/whl/cu124/torch-2.5.0%2Bcu124.whl"
+        );
+
+        // Resolving back preserves %2B verbatim
+        assert_eq!(
+            mapper
+                .resolve_proxy_path(
+                    "https",
+                    "download.pytorch.org",
+                    "whl/cu124/torch-2.5.0%2Bcu124.whl",
+                    None,
+                )
+                .unwrap()
+                .as_str(),
+            "https://download.pytorch.org/whl/cu124/torch-2.5.0%2Bcu124.whl"
+        );
+        assert_eq!(
+            mapper
+                .resolve_packages_path("torch-2.5.0%2Bcu124.whl", None)
+                .unwrap()
+                .as_str(),
+            "https://cdn.pytorch.org/packages/torch-2.5.0%2Bcu124.whl"
+        );
     }
 }

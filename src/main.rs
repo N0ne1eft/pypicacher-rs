@@ -8,7 +8,7 @@ use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-use pypicacher_rs::config::{CliArgs, Config};
+use pypicacher_rs::config::{CliArgs, Config, redact_url};
 use pypicacher_rs::server::{AppState, build_router};
 
 #[tokio::main]
@@ -39,11 +39,20 @@ async fn main() -> Result<()> {
 
     info!(
         listen = %listen_addr,
-        upstream = %state.config.upstream,
+        upstream = %redact_url(&state.config.upstream),
+        extra_indexes = state.indexes.len(),
         max_cache_size = state.config.max_cache_size,
         cache_dir = %state.config.cache_dir.display(),
         "pypicacher-rs listening"
     );
+    for (name, idx) in &state.indexes {
+        info!(
+            index = %name,
+            endpoint = %idx.simple_endpoint(),
+            upstream = %redact_url(&idx.config.upstream),
+            "mounted named index"
+        );
+    }
 
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())

@@ -10,6 +10,7 @@ use crate::rewrite::SimpleFormat;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IndexCacheKey {
+    pub index: String,
     pub project: String,
     pub format: SimpleFormat,
 }
@@ -65,6 +66,10 @@ impl IndexCache {
     }
 
     pub fn lookup(&self, key: &IndexCacheKey) -> IndexLookup {
+        self.lookup_with_ttl(key, self.ttl)
+    }
+
+    pub fn lookup_with_ttl(&self, key: &IndexCacheKey, ttl: Duration) -> IndexLookup {
         if self.max_bytes == 0 {
             return IndexLookup::Miss;
         }
@@ -81,7 +86,7 @@ impl IndexCache {
         inner.lru.remove(&(old_seq, key.clone()));
         inner.lru.insert((new_seq, key.clone()));
 
-        if !self.ttl.is_zero() && entry.fetched_at.elapsed() < self.ttl {
+        if !ttl.is_zero() && entry.fetched_at.elapsed() < ttl {
             IndexLookup::Fresh(entry)
         } else {
             IndexLookup::Stale(entry)
@@ -149,7 +154,11 @@ impl IndexCache {
 
 impl Ord for IndexCacheKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (&self.project, self.format.cache_tag()).cmp(&(&other.project, other.format.cache_tag()))
+        (&self.index, &self.project, self.format.cache_tag()).cmp(&(
+            &other.index,
+            &other.project,
+            other.format.cache_tag(),
+        ))
     }
 }
 
@@ -178,14 +187,17 @@ mod tests {
     fn test_index_cache_lru_eviction() {
         let cache = IndexCache::new(10, Duration::from_secs(60));
         let k1 = IndexCacheKey {
+            index: "default".into(),
             project: "a".into(),
             format: SimpleFormat::Json,
         };
         let k2 = IndexCacheKey {
+            index: "default".into(),
             project: "b".into(),
             format: SimpleFormat::Json,
         };
         let k3 = IndexCacheKey {
+            index: "default".into(),
             project: "c".into(),
             format: SimpleFormat::Json,
         };
@@ -200,5 +212,37 @@ mod tests {
         assert!(matches!(cache.lookup(&k1), IndexLookup::Fresh(_)));
         assert!(matches!(cache.lookup(&k2), IndexLookup::Miss));
         assert!(matches!(cache.lookup(&k3), IndexLookup::Fresh(_)));
+    }
+
+    #[test]
+    fn test_index_cache_isolates_indexes_and_ttls() {
+        let cache = IndexCache::new(1024, Duration::from_secs(60));
+        let k_default = IndexCacheKey {
+            index: "default".into(),
+            project: "torch".into(),
+            format: SimpleFormat::Json,
+        };
+        let k_pytorch = IndexCacheKey {
+            index: "pytorch".into(),
+            project: "torch".into(),
+            format: SimpleFormat::Json,
+        };
+
+        cache.insert(k_default.clone(), make_entry(b"pypi-torch"));
+        cache.insert(k_pytorch.clone(), make_entry(b"cu124-torch"));
+
+        match cache.lookup_with_ttl(&k_default, Duration::from_secs(60)) {
+            IndexLookup::Fresh(e) => assert_eq!(e.body.as_ref(), b"pypi-torch"),
+            _ => panic!("expected Fresh for default index"),
+        }
+        match cache.lookup_with_ttl(&k_pytorch, Duration::from_secs(60)) {
+            IndexLookup::Fresh(e) => assert_eq!(e.body.as_ref(), b"cu124-torch"),
+            _ => panic!("expected Fresh for pytorch index"),
+        }
+        // Per-index TTL of 0s returns Stale immediately while keeping entry for ETag revalidation
+        assert!(matches!(
+            cache.lookup_with_ttl(&k_pytorch, Duration::ZERO),
+            IndexLookup::Stale(_)
+        ));
     }
 }

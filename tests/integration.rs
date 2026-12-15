@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use url::Url;
 
-use pypicacher_rs::config::Config;
+use pypicacher_rs::config::{Config, IndexConfig};
 use pypicacher_rs::server::{AppState, build_router};
 
 #[derive(Clone)]
@@ -234,6 +234,19 @@ async fn mock_truncated_stream(
         .unwrap()
 }
 
+async fn start_proxy_server_with_config(config: Config) -> (SocketAddr, Arc<AppState>) {
+    let state = AppState::build(config).await.unwrap();
+    let router = build_router(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    (addr, state)
+}
+
 async fn start_proxy_server(
     upstream_addr: SocketAddr,
     cache_dir: std::path::PathBuf,
@@ -259,18 +272,10 @@ async fn start_proxy_server(
         connect_timeout: Duration::from_secs(10),
         read_timeout: Duration::from_secs(10),
         log_level: "warn".to_string(),
+        indexes: BTreeMap::new(),
     };
 
-    let state = AppState::build(config).await.unwrap();
-    let router = build_router(Arc::clone(&state));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-
-    (addr, state)
+    start_proxy_server_with_config(config).await
 }
 
 fn direct_client() -> reqwest::Client {
@@ -828,4 +833,373 @@ async fn test_rapid_back_to_back_requests_never_fail() {
 
     // Each of the 20 packages should have hit upstream AT MOST once!
     assert_eq!(up_state.file_hits.load(Ordering::SeqCst), 20);
+}
+
+#[tokio::test]
+async fn test_multi_index_routing_isolation_and_shared_disk_cache() {
+    let mut default_files = HashMap::new();
+    default_files.insert(
+        "torch-2.5.0-cp312-linux_x86_64.whl".into(),
+        b"PYPI_TORCH_CPU".to_vec(),
+    );
+
+    let mut pytorch_files = HashMap::new();
+    pytorch_files.insert(
+        "torch-2.5.0+cu124-cp312-linux_x86_64.whl".into(),
+        b"PYTORCH_TORCH_CU124".to_vec(),
+    );
+    pytorch_files.insert(
+        "torch-2.5.0+cu124-cp312-linux_x86_64.whl.metadata".into(),
+        b"Metadata-Version: 2.1\nName: torch\nVersion: 2.5.0+cu124\n".to_vec(),
+    );
+
+    let (up_default_addr, up_default_state) = start_mock_upstream(default_files).await;
+    let (up_pytorch_addr, up_pytorch_state) = start_mock_upstream(pytorch_files).await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let mut indexes = BTreeMap::new();
+    indexes.insert(
+        "pytorch".to_string(),
+        IndexConfig {
+            upstream: Url::parse(&format!("http://{up_pytorch_addr}/simple/")).unwrap(),
+            upstream_packages_url: None,
+            allowed_upstream_hosts: vec![],
+            upstream_proxy: None,
+            no_proxy: None,
+            no_system_proxy: true,
+            ca_cert: None,
+            danger_accept_invalid_certs: false,
+            index_ttl: Duration::from_secs(60),
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(10),
+        },
+    );
+    indexes.insert(
+        "corp".to_string(),
+        IndexConfig {
+            upstream: Url::parse(&format!("http://{up_pytorch_addr}/simple/")).unwrap(),
+            upstream_packages_url: Some(
+                Url::parse(&format!("http://{up_pytorch_addr}/files/")).unwrap(),
+            ),
+            allowed_upstream_hosts: vec![],
+            upstream_proxy: None,
+            no_proxy: None,
+            no_system_proxy: true,
+            ca_cert: None,
+            danger_accept_invalid_certs: false,
+            index_ttl: Duration::from_secs(60),
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(10),
+        },
+    );
+
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        cache_dir: tmp_dir.path().to_path_buf(),
+        max_cache_size: 10 * 1024 * 1024,
+        evict_high_watermark: 1.0,
+        evict_low_watermark: 0.85,
+        upstream: Url::parse(&format!("http://{up_default_addr}/simple/")).unwrap(),
+        upstream_packages_url: Some(
+            Url::parse(&format!("http://{up_default_addr}/files/")).unwrap(),
+        ),
+        allowed_upstream_hosts: vec![],
+        upstream_proxy: None,
+        no_proxy: None,
+        no_system_proxy: true,
+        ca_cert: None,
+        danger_accept_invalid_certs: false,
+        index_ttl: Duration::from_secs(60),
+        index_cache_max_bytes: 16 * 1024 * 1024,
+        connect_timeout: Duration::from_secs(10),
+        read_timeout: Duration::from_secs(10),
+        log_level: "warn".to_string(),
+        indexes,
+    };
+
+    let (proxy_addr, state) = start_proxy_server_with_config(config).await;
+    let client = direct_client();
+
+    // 1. Named index root and project redirects preserve `/<name>/simple/...` prefix
+    let r = client
+        .get(format!("http://{proxy_addr}/pytorch/simple"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(r.headers().get(header::LOCATION).unwrap(), "/pytorch/simple/");
+
+    let r = client
+        .get(format!("http://{proxy_addr}/pytorch/simple/Torch_Pkg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(
+        r.headers().get(header::LOCATION).unwrap(),
+        "/pytorch/simple/torch-pkg/"
+    );
+
+    // 2. Unconfigured index returns 404
+    let r = client
+        .get(format!("http://{proxy_addr}/unknown/simple/torch/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    // 3. Same project name `torch` resolves independently per index without IndexCache collision
+    let default_json = resp_json(
+        client
+            .get(format!("http://{proxy_addr}/simple/torch/"))
+            .header(header::ACCEPT, "application/vnd.pypi.simple.v1+json")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let default_wheel = default_json["files"][0]["url"].as_str().unwrap().to_string();
+    assert_eq!(default_wheel, "/packages/torch-2.5.0-cp312-linux_x86_64.whl");
+
+    let pytorch_json = resp_json(
+        client
+            .get(format!("http://{proxy_addr}/pytorch/simple/torch/"))
+            .header(header::ACCEPT, "application/vnd.pypi.simple.v1+json")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let pytorch_wheel = pytorch_json["files"][0]["url"].as_str().unwrap().to_string();
+    assert_eq!(
+        pytorch_wheel,
+        format!("/pytorch/proxy/http/{up_pytorch_addr}/files/torch-2.5.0+cu124-cp312-linux_x86_64.whl")
+    );
+
+    let pytorch_html = client
+        .get(format!("http://{proxy_addr}/pytorch/simple/torch/"))
+        .header(header::ACCEPT, "text/html")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(pytorch_html.contains(&format!(
+        r#"href="/pytorch/proxy/http/{up_pytorch_addr}/files/torch-2.5.0+cu124-cp312-linux_x86_64.whl#sha256=0000""#
+    )));
+
+    let corp_json = resp_json(
+        client
+            .get(format!("http://{proxy_addr}/corp/simple/torch/"))
+            .header(header::ACCEPT, "application/vnd.pypi.simple.v1+json")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let corp_wheel = corp_json["files"][0]["url"].as_str().unwrap().to_string();
+    assert_eq!(
+        corp_wheel,
+        "/corp/packages/torch-2.5.0+cu124-cp312-linux_x86_64.whl"
+    );
+
+    // 4. Packages fetch from their respective upstreams and deduplicate in shared DiskCache
+    let (xc_def, body_def) =
+        fetch_pkg(&client, &format!("http://{proxy_addr}{default_wheel}")).await;
+    assert_eq!(xc_def, "MISS");
+    assert_eq!(body_def, Bytes::from_static(b"PYPI_TORCH_CPU"));
+    wait_in_flight_idle(&state).await;
+
+    let (xc_pt, body_pt) =
+        fetch_pkg(&client, &format!("http://{proxy_addr}{pytorch_wheel}")).await;
+    assert_eq!(xc_pt, "MISS");
+    assert_eq!(body_pt, Bytes::from_static(b"PYTORCH_TORCH_CU124"));
+    wait_in_flight_idle(&state).await;
+
+    // PEP 658 .metadata sidecar works on named index /<name>/proxy/...
+    let (xc_meta, body_meta) =
+        fetch_pkg(&client, &format!("http://{proxy_addr}{pytorch_wheel}.metadata")).await;
+    assert_eq!(xc_meta, "MISS");
+    assert!(String::from_utf8_lossy(&body_meta).contains("Version: 2.5.0+cu124"));
+    wait_in_flight_idle(&state).await;
+
+    // `corp` points to the same upstream URL as `pytorch`, so it hits the shared disk cache!
+    let (xc_corp, body_corp) =
+        fetch_pkg(&client, &format!("http://{proxy_addr}{corp_wheel}")).await;
+    assert_eq!(xc_corp, "HIT");
+    assert_eq!(body_corp, Bytes::from_static(b"PYTORCH_TORCH_CU124"));
+    assert_eq!(up_default_state.file_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(up_pytorch_state.file_hits.load(Ordering::SeqCst), 2); // wheel + .metadata
+
+    // 5. SSRF allowlists are isolated per index
+    let cross1 = client
+        .get(format!(
+            "http://{proxy_addr}/proxy/http/{up_pytorch_addr}/files/torch-2.5.0+cu124-cp312-linux_x86_64.whl"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross1.status(), StatusCode::FORBIDDEN);
+
+    let cross2 = client
+        .get(format!(
+            "http://{proxy_addr}/pytorch/proxy/http/{up_default_addr}/files/torch-2.5.0-cp312-linux_x86_64.whl"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross2.status(), StatusCode::FORBIDDEN);
+
+    // 6. `/` and `/stats` list all mounted indexes
+    let home = client
+        .get(format!("http://{proxy_addr}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(home.contains("/simple/"));
+    assert!(home.contains("/pytorch/simple/"));
+    assert!(home.contains("/corp/simple/"));
+
+    let stats = resp_json(
+        client
+            .get(format!("http://{proxy_addr}/stats"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let idx_list = stats["indexes"].as_array().unwrap();
+    assert_eq!(idx_list.len(), 3);
+    assert_eq!(idx_list[0]["name"], "default");
+    assert_eq!(idx_list[0]["endpoint"], "/simple/");
+    assert_eq!(idx_list[1]["name"], "corp");
+    assert_eq!(idx_list[1]["endpoint"], "/corp/simple/");
+    assert_eq!(idx_list[2]["name"], "pytorch");
+    assert_eq!(idx_list[2]["endpoint"], "/pytorch/simple/");
+}
+
+#[tokio::test]
+async fn test_multi_index_per_index_proxy_and_ttl_override() {
+    let mut proxied_files = HashMap::new();
+    proxied_files.insert("demo-1.0.whl".into(), b"VIA_PROXY".to_vec());
+
+    let mut direct_files = HashMap::new();
+    direct_files.insert("demo-2.0.whl".into(), b"DIRECT_NO_PROXY".to_vec());
+
+    let (up_proxied_addr, up_proxied_state) = start_mock_upstream(proxied_files).await;
+    let (up_direct_addr, up_direct_state) = start_mock_upstream(direct_files).await;
+    let (http_proxy_addr, proxy_hits) = start_local_http_proxy(None).await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let mut indexes = BTreeMap::new();
+    indexes.insert(
+        "direct".to_string(),
+        IndexConfig {
+            upstream: Url::parse(&format!("http://{up_direct_addr}/simple/")).unwrap(),
+            upstream_packages_url: Some(
+                Url::parse(&format!("http://{up_direct_addr}/files/")).unwrap(),
+            ),
+            allowed_upstream_hosts: vec![],
+            upstream_proxy: Some("none".to_string()),
+            no_proxy: None,
+            no_system_proxy: true,
+            ca_cert: None,
+            danger_accept_invalid_certs: false,
+            index_ttl: Duration::ZERO,
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(10),
+        },
+    );
+
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        cache_dir: tmp_dir.path().to_path_buf(),
+        max_cache_size: 10 * 1024 * 1024,
+        evict_high_watermark: 1.0,
+        evict_low_watermark: 0.85,
+        upstream: Url::parse(&format!("http://{up_proxied_addr}/simple/")).unwrap(),
+        upstream_packages_url: Some(
+            Url::parse(&format!("http://{up_proxied_addr}/files/")).unwrap(),
+        ),
+        allowed_upstream_hosts: vec![],
+        upstream_proxy: Some(format!("http://{http_proxy_addr}")),
+        no_proxy: None,
+        no_system_proxy: true,
+        ca_cert: None,
+        danger_accept_invalid_certs: false,
+        index_ttl: Duration::from_secs(60),
+        index_cache_max_bytes: 16 * 1024 * 1024,
+        connect_timeout: Duration::from_secs(10),
+        read_timeout: Duration::from_secs(10),
+        log_level: "warn".to_string(),
+        indexes,
+    };
+
+    let (cacher_addr, _state) = start_proxy_server_with_config(config).await;
+    let client = direct_client();
+
+    // 1. Default index goes through global HTTP proxy and caches for 60s
+    let r1 = client
+        .get(format!("http://{cacher_addr}/simple/demo/"))
+        .header(header::ACCEPT, "application/vnd.pypi.simple.v1+json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(
+        r1.headers().get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=60"
+    );
+    let _ = resp_json(r1).await;
+
+    let (xc, body) = fetch_pkg(&client, &format!("http://{cacher_addr}/packages/demo-1.0.whl")).await;
+    assert_eq!(xc, "MISS");
+    assert_eq!(body, Bytes::from_static(b"VIA_PROXY"));
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+
+    // Second default index lookup is a cache HIT (does not hit upstream or HTTP proxy)
+    let r2 = client
+        .get(format!("http://{cacher_addr}/simple/demo/"))
+        .header(header::ACCEPT, "application/vnd.pypi.simple.v1+json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.headers().get("x-cache").unwrap(), "HIT");
+    assert_eq!(up_proxied_state.index_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Named `direct` index bypasses HTTP proxy (`upstream_proxy = "none"`) and uses TTL = 0s
+    let d1 = client
+        .get(format!("http://{cacher_addr}/direct/simple/demo/"))
+        .header(header::ACCEPT, "application/vnd.pypi.simple.v1+json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d1.status(), StatusCode::OK);
+    assert_eq!(d1.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+    let _ = resp_json(d1).await;
+
+    let (dxc, dbody) = fetch_pkg(
+        &client,
+        &format!("http://{cacher_addr}/direct/packages/demo-2.0.whl"),
+    )
+    .await;
+    assert_eq!(dxc, "MISS");
+    assert_eq!(dbody, Bytes::from_static(b"DIRECT_NO_PROXY"));
+    // HTTP proxy was NOT hit by the `direct` index
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+
+    // Second `direct` index lookup re-fetches upstream due to per-index `index_ttl = 0s`
+    let d2 = client
+        .get(format!("http://{cacher_addr}/direct/simple/demo/"))
+        .header(header::ACCEPT, "application/vnd.pypi.simple.v1+json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d2.status(), StatusCode::OK);
+    assert_eq!(up_direct_state.index_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
 }

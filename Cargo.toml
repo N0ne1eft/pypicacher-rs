@@ -1,6 +1,6 @@
 [package]
 name = "pypicacher-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "High-performance PyPI caching proxy in Rust with concurrent streaming, LRU disk eviction, and upstream HTTP proxy support"
 license = "MIT OR Apache-2.0"

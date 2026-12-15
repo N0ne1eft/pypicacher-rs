@@ -1,13 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::SeekFrom;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use bytes::Bytes;
@@ -23,9 +23,9 @@ use url::Url;
 
 use crate::cache::DiskCache;
 use crate::cache::index_cache::{CachedIndex, IndexCache, IndexCacheKey, IndexLookup};
-use crate::config::Config;
+use crate::config::{Config, IndexConfig, redact_url, validate_index_name};
 use crate::downloader::{DownloadManager, DownloadOutcome};
-use crate::metrics::Metrics;
+use crate::metrics::{IndexInfo, Metrics, RuntimeStats};
 use crate::range::{RangeParseResult, parse_range_header};
 use crate::rewrite::{
     RewriteError, SimpleFormat, UrlMapper, negotiate_simple_format, normalize_project_name,
@@ -36,6 +36,7 @@ use crate::upstream::UpstreamClients;
 const CACHE_STREAM_BUF_SIZE: usize = 256 * 1024; // 256 KiB
 const HEADER_X_CACHE: HeaderName = HeaderName::from_static("x-cache");
 const HEADER_X_PYPI_LAST_SERIAL: HeaderName = HeaderName::from_static("x-pypi-last-serial");
+pub const DEFAULT_INDEX_NAME: &str = "default";
 
 #[derive(Clone)]
 enum IndexFetchPhase {
@@ -52,12 +53,61 @@ enum IndexFetchPhase {
     Failed(String),
 }
 
+/// Runtime resources for a single mounted PyPI Simple Repository index.
+pub struct IndexRuntime {
+    pub name: String,
+    /// `""` for the default `/simple/` index, or `"/<name>"` for named indexes.
+    pub route_prefix: String,
+    pub packages_prefix: String,
+    pub proxy_prefix: String,
+    pub config: IndexConfig,
+    pub mapper: Arc<UrlMapper>,
+    pub upstream: UpstreamClients,
+}
+
+impl IndexRuntime {
+    fn new(
+        name: String,
+        route_prefix: String,
+        config: IndexConfig,
+        upstream: UpstreamClients,
+    ) -> Self {
+        let mapper = Arc::new(UrlMapper::with_route_prefix(
+            &route_prefix,
+            &config.upstream,
+            config.upstream_packages_url.clone(),
+            &config.allowed_upstream_hosts,
+        ));
+        let packages_prefix = format!("{route_prefix}/packages/");
+        let proxy_prefix = format!("{route_prefix}/proxy/");
+        Self {
+            name,
+            route_prefix,
+            packages_prefix,
+            proxy_prefix,
+            config,
+            mapper,
+            upstream,
+        }
+    }
+
+    pub fn simple_endpoint(&self) -> String {
+        format!("{}/simple/", self.route_prefix)
+    }
+}
+
+#[derive(Clone)]
+struct IndexHandlerState {
+    app: Arc<AppState>,
+    index: Arc<IndexRuntime>,
+}
+
 pub struct AppState {
     pub config: Config,
     pub cache: Arc<DiskCache>,
     pub index_cache: Arc<IndexCache>,
-    pub mapper: Arc<UrlMapper>,
-    pub upstream: UpstreamClients,
+    pub default_index: Arc<IndexRuntime>,
+    pub indexes: BTreeMap<String, Arc<IndexRuntime>>,
     pub downloader: Arc<DownloadManager>,
     pub metrics: Arc<Metrics>,
     in_flight_index: Mutex<HashMap<IndexCacheKey, watch::Receiver<IndexFetchPhase>>>,
@@ -65,6 +115,10 @@ pub struct AppState {
 
 impl AppState {
     pub async fn build(config: Config) -> anyhow::Result<Arc<Self>> {
+        for name in config.indexes.keys() {
+            validate_index_name(name)?;
+        }
+
         let metrics = Arc::new(Metrics::default());
         let cache = DiskCache::open(
             &config.cache_dir,
@@ -79,24 +133,40 @@ impl AppState {
             config.index_cache_max_bytes,
             config.index_ttl,
         ));
-        let mapper = Arc::new(UrlMapper::new(
-            &config.upstream,
-            config.upstream_packages_url.clone(),
-            &config.allowed_upstream_hosts,
+
+        let default_cfg = config.default_index_config();
+        let default_upstream = UpstreamClients::from_index_config(&default_cfg, DEFAULT_INDEX_NAME)?;
+        let default_index = Arc::new(IndexRuntime::new(
+            DEFAULT_INDEX_NAME.to_string(),
+            String::new(),
+            default_cfg.clone(),
+            default_upstream.clone(),
         ));
-        let upstream = UpstreamClients::from_config(&config)?;
-        let downloader = DownloadManager::new(
-            Arc::clone(&cache),
-            upstream.clone(),
-            Arc::clone(&metrics),
-        );
+
+        let mut indexes = BTreeMap::new();
+        for (name, idx_cfg) in &config.indexes {
+            let idx_upstream = if idx_cfg.has_same_http_client_settings(&default_cfg) {
+                default_upstream.clone()
+            } else {
+                UpstreamClients::from_index_config(idx_cfg, name)?
+            };
+            let runtime = Arc::new(IndexRuntime::new(
+                name.clone(),
+                format!("/{name}"),
+                idx_cfg.clone(),
+                idx_upstream,
+            ));
+            indexes.insert(name.clone(), runtime);
+        }
+
+        let downloader = DownloadManager::new(Arc::clone(&cache), Arc::clone(&metrics));
 
         Ok(Arc::new(Self {
             config,
             cache,
             index_cache,
-            mapper,
-            upstream,
+            default_index,
+            indexes,
             downloader,
             metrics,
             in_flight_index: Mutex::new(HashMap::new()),
@@ -105,56 +175,99 @@ impl AppState {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let mut router: Router = Router::new()
+        .route("/", get(handle_home))
+        .route("/healthz", get(handle_healthz))
+        .route("/stats", get(handle_stats))
+        .with_state(Arc::clone(&state))
+        .merge(build_index_router(
+            Arc::clone(&state),
+            Arc::clone(&state.default_index),
+        ));
+
+    for index in state.indexes.values() {
+        router = router.merge(build_index_router(Arc::clone(&state), Arc::clone(index)));
+    }
+
+    router
+}
+
+fn build_index_router(app: Arc<AppState>, index: Arc<IndexRuntime>) -> Router {
+    let prefix = index.route_prefix.clone();
+    let ctx = IndexHandlerState { app, index };
+
     // Enable gzip/brotli compression strictly for Simple API HTML/JSON routes,
     // leaving already-compressed binary package streams (.whl, .tar.gz) untouched.
     let simple_routes = Router::new()
-        .route("/simple", get(redirect_simple_root))
-        .route("/simple/", get(handle_simple_root).head(handle_simple_root))
         .route(
-            "/simple/{project}",
+            &format!("{prefix}/simple"),
+            get(redirect_simple_root).head(redirect_simple_root),
+        )
+        .route(
+            &format!("{prefix}/simple/"),
+            get(handle_simple_root).head(handle_simple_root),
+        )
+        .route(
+            &format!("{prefix}/simple/{{project}}"),
             get(redirect_simple_project).head(redirect_simple_project),
         )
         .route(
-            "/simple/{project}/",
+            &format!("{prefix}/simple/{{project}}/"),
             get(handle_simple_project).head(handle_simple_project),
         )
         .layer(CompressionLayer::new());
 
     Router::new()
-        .route("/", get(handle_home))
-        .route("/healthz", get(handle_healthz))
-        .route("/stats", get(handle_stats))
         .merge(simple_routes)
         .route(
-            "/packages/{*path}",
+            &format!("{prefix}/packages/{{*path}}"),
             get(handle_packages).head(handle_packages),
         )
         .route(
-            "/proxy/{scheme}/{authority}/{*path}",
+            &format!("{prefix}/proxy/{{scheme}}/{{authority}}/{{*path}}"),
             get(handle_proxy).head(handle_proxy),
         )
-        .with_state(state)
+        .with_state(ctx)
 }
 
 async fn handle_home(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let (count, bytes) = state.cache.stats();
     let max = state.cache.max_size();
+
+    let mut indexes_listing = format!(
+        "- {}: {} -> {}\n",
+        state.default_index.name,
+        state.default_index.simple_endpoint(),
+        redact_url(&state.default_index.config.upstream)
+    );
+    for idx in state.indexes.values() {
+        indexes_listing.push_str(&format!(
+            "- {}: {} -> {}\n",
+            idx.name,
+            idx.simple_endpoint(),
+            redact_url(&idx.config.upstream)
+        ));
+    }
+
     let body = format!(
         "pypicacher-rs {}\n\
          \n\
-         Upstream: {}\n\
+         Indexes:\n\
+         {indexes_listing}\
+         \n\
          Cache: {} packages ({} / {} bytes)\n\
          \n\
          Usage:\n\
          - uv:  uv pip install --default-index http://<host>:<port>/simple/ <package>\n\
          - pip: pip install --index-url http://<host>:<port>/simple/ --trusted-host <host> <package>\n\
+         - Additional indexes: http://<host>:<port>/<name>/simple/\n\
          \n\
          Endpoints:\n\
-         - /simple/  PyPI Simple Repository API (PEP 503 & PEP 691)\n\
-         - /stats    JSON cache and traffic metrics\n\
-         - /healthz  Health check\n",
+         - /simple/         Default PyPI Simple Repository API (PEP 503 & PEP 691)\n\
+         - /<name>/simple/  Named index Simple Repository API\n\
+         - /stats           JSON cache and traffic metrics\n\
+         - /healthz         Health check\n",
         env!("CARGO_PKG_VERSION"),
-        state.config.upstream,
         count,
         bytes,
         max
@@ -177,31 +290,54 @@ async fn handle_healthz() -> impl IntoResponse {
 async fn handle_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let (cached_packages, cache_bytes_used) = state.cache.stats();
     let (index_entries, index_bytes) = state.index_cache.stats();
-    let snapshot = state.metrics.snapshot(
+
+    let mut indexes = Vec::with_capacity(1 + state.indexes.len());
+    indexes.push(IndexInfo {
+        name: state.default_index.name.clone(),
+        endpoint: state.default_index.simple_endpoint(),
+        upstream: redact_url(&state.default_index.config.upstream),
+    });
+    for idx in state.indexes.values() {
+        indexes.push(IndexInfo {
+            name: idx.name.clone(),
+            endpoint: idx.simple_endpoint(),
+            upstream: redact_url(&idx.config.upstream),
+        });
+    }
+
+    let snapshot = state.metrics.snapshot(RuntimeStats {
         cached_packages,
         cache_bytes_used,
-        state.cache.max_size(),
-        state.downloader.in_flight_count(),
-        index_entries,
-        index_bytes,
-    );
+        cache_max_bytes: state.cache.max_size(),
+        in_flight_downloads: state.downloader.in_flight_count(),
+        index_cache_entries: index_entries,
+        index_cache_bytes: index_bytes,
+        indexes,
+    });
     axum::Json(snapshot)
 }
 
-async fn redirect_simple_root() -> Redirect {
-    Redirect::permanent("/simple/")
+async fn redirect_simple_root(State(ctx): State<IndexHandlerState>) -> Redirect {
+    Redirect::permanent(&ctx.index.simple_endpoint())
 }
 
-async fn redirect_simple_project(Path(project): Path<String>) -> Response {
+async fn redirect_simple_project(
+    State(ctx): State<IndexHandlerState>,
+    Path(project): Path<String>,
+) -> Response {
     match normalize_project_name(&project) {
-        Ok(normalized) => Redirect::permanent(&format!("/simple/{normalized}/")).into_response(),
+        Ok(normalized) => Redirect::permanent(&format!(
+            "{}/simple/{normalized}/",
+            ctx.index.route_prefix
+        ))
+        .into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     }
 }
 
-/// Streams the upstream root `/simple/` index directly without buffering tens of megabytes in RAM.
+/// Streams the upstream root Simple index directly without buffering tens of megabytes in RAM.
 async fn handle_simple_root(
-    State(state): State<Arc<AppState>>,
+    State(ctx): State<IndexHandlerState>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
@@ -212,22 +348,22 @@ async fn handle_simple_root(
     );
 
     let req = if method == Method::HEAD {
-        state
+        ctx.index
             .upstream
             .index_client
-            .head(state.config.upstream.clone())
+            .head(ctx.index.config.upstream.clone())
     } else {
-        state
+        ctx.index
             .upstream
             .index_client
-            .get(state.config.upstream.clone())
+            .get(ctx.index.config.upstream.clone())
     }
     .header(header::ACCEPT, format.upstream_accept_header());
 
     let resp = match req.send().await {
         Ok(r) => r,
         Err(err) => {
-            warn!(error = %err, "failed to fetch upstream root /simple/");
+            warn!(index = %ctx.index.name, error = %err, "failed to fetch upstream root simple index");
             return (StatusCode::BAD_GATEWAY, format!("upstream error: {err}")).into_response();
         }
     };
@@ -254,11 +390,13 @@ async fn handle_simple_root(
         )
     };
 
-    builder.body(body).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn handle_simple_project(
-    State(state): State<Arc<AppState>>,
+    State(ctx): State<IndexHandlerState>,
     method: Method,
     Path(project): Path<String>,
     headers: HeaderMap,
@@ -274,7 +412,8 @@ async fn handle_simple_project(
             .and_then(|v| v.to_str().ok()),
     );
     let key = IndexCacheKey {
-        project: normalized.clone(),
+        index: ctx.index.name.clone(),
+        project: normalized,
         format,
     };
 
@@ -290,17 +429,18 @@ async fn handle_simple_project(
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok());
 
-    let stale_prev = match state.index_cache.lookup(&key) {
+    let index_ttl = ctx.index.config.index_ttl;
+    let stale_prev = match ctx.app.index_cache.lookup_with_ttl(&key, index_ttl) {
         IndexLookup::Fresh(entry) if !client_no_cache => {
-            state.metrics.index_hits.fetch_add(1, Ordering::Relaxed);
-            return build_index_response(&entry, method, client_if_none_match, "HIT", &state.config);
+            ctx.app.metrics.index_hits.fetch_add(1, Ordering::Relaxed);
+            return build_index_response(&entry, method, client_if_none_match, "HIT", index_ttl);
         }
         IndexLookup::Fresh(entry) | IndexLookup::Stale(entry) => Some(entry),
         IndexLookup::Miss => None,
     };
 
     // Singleflight fetch/revalidation against upstream Simple API.
-    let mut rx = acquire_or_spawn_index_fetch(Arc::clone(&state), key.clone(), stale_prev);
+    let mut rx = acquire_or_spawn_index_fetch(ctx, key, stale_prev);
     let result = loop {
         let current = rx.borrow_and_update().clone();
         match current {
@@ -317,7 +457,7 @@ async fn handle_simple_project(
     match result {
         IndexFetchPhase::Ready { entry, revalidated } => {
             let x_cache = if revalidated { "REVALIDATED" } else { "MISS" };
-            build_index_response(&entry, method, client_if_none_match, x_cache, &state.config)
+            build_index_response(&entry, method, client_if_none_match, x_cache, index_ttl)
         }
         IndexFetchPhase::UpstreamNonOk {
             status,
@@ -345,11 +485,11 @@ async fn handle_simple_project(
 }
 
 fn acquire_or_spawn_index_fetch(
-    state: Arc<AppState>,
+    ctx: IndexHandlerState,
     key: IndexCacheKey,
     stale_prev: Option<Arc<CachedIndex>>,
 ) -> watch::Receiver<IndexFetchPhase> {
-    let mut map = state.in_flight_index.lock();
+    let mut map = ctx.app.in_flight_index.lock();
     if let Some(existing) = map.get(&key) {
         return existing.clone();
     }
@@ -358,30 +498,30 @@ fn acquire_or_spawn_index_fetch(
     map.insert(key.clone(), rx.clone());
     drop(map);
 
-    let state_clone = Arc::clone(&state);
     tokio::spawn(async move {
-        let phase = fetch_and_rewrite_index(&state_clone, &key, stale_prev).await;
+        let phase = fetch_and_rewrite_index(&ctx, &key, stale_prev).await;
         let _ = tx.send(phase);
-        state_clone.in_flight_index.lock().remove(&key);
+        ctx.app.in_flight_index.lock().remove(&key);
     });
 
     rx
 }
 
 async fn fetch_and_rewrite_index(
-    state: &AppState,
+    ctx: &IndexHandlerState,
     key: &IndexCacheKey,
     stale_prev: Option<Arc<CachedIndex>>,
 ) -> IndexFetchPhase {
-    let upstream_url = match state.config.upstream.join(&format!("{}/", key.project)) {
+    let upstream_url = match ctx.index.config.upstream.join(&format!("{}/", key.project)) {
         Ok(u) => u,
         Err(err) => return IndexFetchPhase::Failed(format!("invalid upstream project URL: {err}")),
     };
 
-    let mut req = state
+    let mut req = ctx
+        .index
         .upstream
         .index_client
-        .get(upstream_url.clone())
+        .get(upstream_url)
         .header(header::ACCEPT, key.format.upstream_accept_header());
 
     if let Some(ref prev) = stale_prev
@@ -393,7 +533,7 @@ async fn fetch_and_rewrite_index(
     let resp = match req.send().await {
         Ok(r) => r,
         Err(err) => {
-            warn!(project = %key.project, error = %err, "upstream index fetch failed");
+            warn!(index = %key.index, project = %key.project, error = %err, "upstream index fetch failed");
             return IndexFetchPhase::Failed(format!("upstream index fetch failed: {err}"));
         }
     };
@@ -401,8 +541,12 @@ async fn fetch_and_rewrite_index(
     if resp.status() == StatusCode::NOT_MODIFIED
         && let Some(prev) = stale_prev
     {
-        state.metrics.index_revalidated.fetch_add(1, Ordering::Relaxed);
-        let entry = state
+        ctx.app
+            .metrics
+            .index_revalidated
+            .fetch_add(1, Ordering::Relaxed);
+        let entry = ctx
+            .app
             .index_cache
             .mark_revalidated(key)
             .unwrap_or(prev);
@@ -427,7 +571,7 @@ async fn fetch_and_rewrite_index(
         };
     }
 
-    state.metrics.index_misses.fetch_add(1, Ordering::Relaxed);
+    ctx.app.metrics.index_misses.fetch_add(1, Ordering::Relaxed);
 
     let final_url = resp.url().clone();
     let content_type = resp
@@ -453,22 +597,22 @@ async fn fetch_and_rewrite_index(
     let raw_bytes = match resp.bytes().await {
         Ok(b) => b,
         Err(err) => {
-            warn!(project = %key.project, error = %err, "failed to read upstream index body");
+            warn!(index = %key.index, project = %key.project, error = %err, "failed to read upstream index body");
             return IndexFetchPhase::Failed(format!("failed to read upstream index body: {err}"));
         }
     };
 
     let rewritten_bytes = if content_type.to_ascii_lowercase().contains("json") {
-        match rewrite_simple_json(&raw_bytes, &final_url, &state.mapper) {
+        match rewrite_simple_json(&raw_bytes, &final_url, &ctx.index.mapper) {
             Ok(b) => Bytes::from(b),
             Err(err) => {
-                warn!(project = %key.project, error = %err, "failed to rewrite Simple JSON");
+                warn!(index = %key.index, project = %key.project, error = %err, "failed to rewrite Simple JSON");
                 return IndexFetchPhase::Failed(format!("invalid upstream Simple JSON: {err}"));
             }
         }
     } else {
         let html = String::from_utf8_lossy(&raw_bytes);
-        Bytes::from(rewrite_simple_html(&html, &final_url, &state.mapper).into_bytes())
+        Bytes::from(rewrite_simple_html(&html, &final_url, &ctx.index.mapper).into_bytes())
     };
 
     let proxy_etag = compute_weak_etag(&rewritten_bytes);
@@ -481,7 +625,7 @@ async fn fetch_and_rewrite_index(
         fetched_at: Instant::now(),
     };
 
-    let entry = state.index_cache.insert(key.clone(), cached);
+    let entry = ctx.app.index_cache.insert(key.clone(), cached);
     IndexFetchPhase::Ready {
         entry,
         revalidated: false,
@@ -493,9 +637,9 @@ fn build_index_response(
     method: Method,
     client_if_none_match: Option<&str>,
     x_cache: &'static str,
-    config: &Config,
+    index_ttl: Duration,
 ) -> Response {
-    let ttl_secs = config.index_ttl.as_secs();
+    let ttl_secs = index_ttl.as_secs();
     let cache_control = if ttl_secs > 0 {
         format!("public, max-age={ttl_secs}")
     } else {
@@ -544,33 +688,45 @@ fn build_index_response(
 }
 
 async fn handle_packages(
-    State(state): State<Arc<AppState>>,
+    State(ctx): State<IndexHandlerState>,
     method: Method,
-    Path(path): Path<String>,
-    RawQuery(query): RawQuery,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    match state
+    let Some(raw_path) = uri.path().strip_prefix(&ctx.index.packages_prefix) else {
+        return rewrite_error_response(RewriteError::InvalidPath);
+    };
+    match ctx
+        .index
         .mapper
-        .resolve_packages_path(&path, query.as_deref())
+        .resolve_packages_path(raw_path, uri.query())
     {
-        Ok(upstream_url) => serve_package(state, method, upstream_url, headers).await,
+        Ok(upstream_url) => serve_package(ctx, method, upstream_url, headers).await,
         Err(err) => rewrite_error_response(err),
     }
 }
 
 async fn handle_proxy(
-    State(state): State<Arc<AppState>>,
+    State(ctx): State<IndexHandlerState>,
     method: Method,
-    Path((scheme, authority, path)): Path<(String, String, String)>,
-    RawQuery(query): RawQuery,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    match state
+    let Some(rest) = uri.path().strip_prefix(&ctx.index.proxy_prefix) else {
+        return rewrite_error_response(RewriteError::InvalidPath);
+    };
+    let Some((scheme, after_scheme)) = rest.split_once('/') else {
+        return rewrite_error_response(RewriteError::InvalidPath);
+    };
+    let Some((encoded_authority, raw_path)) = after_scheme.split_once('/') else {
+        return rewrite_error_response(RewriteError::InvalidPath);
+    };
+    match ctx
+        .index
         .mapper
-        .resolve_proxy_path(&scheme, &authority, &path, query.as_deref())
+        .resolve_proxy_path(scheme, encoded_authority, raw_path, uri.query())
     {
-        Ok(upstream_url) => serve_package(state, method, upstream_url, headers).await,
+        Ok(upstream_url) => serve_package(ctx, method, upstream_url, headers).await,
         Err(err) => rewrite_error_response(err),
     }
 }
@@ -585,7 +741,7 @@ fn rewrite_error_response(err: RewriteError) -> Response {
 }
 
 async fn serve_package(
-    state: Arc<AppState>,
+    ctx: IndexHandlerState,
     method: Method,
     upstream_url: Url,
     req_headers: HeaderMap,
@@ -600,7 +756,7 @@ async fn serve_package(
 
     // 1. Handle HEAD requests without triggering a full package download on miss.
     if method == Method::HEAD {
-        if let Some(pkg) = state.cache.peek(&cache_key) {
+        if let Some(pkg) = ctx.app.cache.peek(&cache_key) {
             let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, &pkg.meta.content_type)
@@ -621,18 +777,18 @@ async fn serve_package(
                 .body(Body::empty())
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
-        return proxy_head_request(&state, upstream_url).await;
+        return proxy_head_request(&ctx, upstream_url).await;
     }
 
     // 2. Check disk cache (and touch LRU access time on hit).
-    if let Some(pkg) = state.cache.get_and_touch(&cache_key) {
+    if let Some(pkg) = ctx.app.cache.get_and_touch(&cache_key) {
         if let Some(inm) = req_headers
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok())
             && let Some(ref etag) = pkg.meta.etag
             && etag_matches(inm, etag)
         {
-            state.metrics.package_hits.fetch_add(1, Ordering::Relaxed);
+            ctx.app.metrics.package_hits.fetch_add(1, Ordering::Relaxed);
             return Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
                 .header(header::ETAG, etag)
@@ -671,8 +827,8 @@ async fn serve_package(
                             let limited = file.take(len);
                             let stream = ReaderStream::with_capacity(limited, CACHE_STREAM_BUF_SIZE);
 
-                            state.metrics.package_hits.fetch_add(1, Ordering::Relaxed);
-                            state
+                            ctx.app.metrics.package_hits.fetch_add(1, Ordering::Relaxed);
+                            ctx.app
                                 .metrics
                                 .bytes_served_from_cache
                                 .fetch_add(len, Ordering::Relaxed);
@@ -710,13 +866,13 @@ async fn serve_package(
                 }
 
                 let stream = ReaderStream::with_capacity(file, CACHE_STREAM_BUF_SIZE);
-                state.metrics.package_hits.fetch_add(1, Ordering::Relaxed);
-                state
+                ctx.app.metrics.package_hits.fetch_add(1, Ordering::Relaxed);
+                ctx.app
                     .metrics
                     .bytes_served_from_cache
                     .fetch_add(total_size, Ordering::Relaxed);
 
-                debug!(filename = %pkg.meta.filename, size = total_size, "cache HIT");
+                debug!(index = %ctx.index.name, filename = %pkg.meta.filename, size = total_size, "cache HIT");
 
                 let mut builder = Response::builder()
                     .status(StatusCode::OK)
@@ -750,17 +906,23 @@ async fn serve_package(
 
     // 3. Cache MISS with a Range header (e.g. uv peeking wheel ZIP metadata): pass through directly.
     if let Some(range_hdr) = req_headers.get(header::RANGE).cloned() {
-        state
+        ctx.app
             .metrics
             .package_range_bypasses
             .fetch_add(1, Ordering::Relaxed);
-        return proxy_range_request(&state, upstream_url, range_hdr).await;
+        return proxy_range_request(&ctx, upstream_url, range_hdr).await;
     }
 
     // 4. Cache MISS (full GET): download from upstream and stream to downstream concurrently!
-    match state
+    match ctx
+        .app
         .downloader
-        .fetch_and_stream(cache_key, upstream_url, filename)
+        .fetch_and_stream(
+            cache_key,
+            upstream_url,
+            filename,
+            ctx.index.upstream.clone(),
+        )
         .await
     {
         DownloadOutcome::Stream {
@@ -770,16 +932,22 @@ async fn serve_package(
             cache_bypass,
         } => {
             let x_cache = if cache_bypass {
-                state.metrics.package_misses.fetch_add(1, Ordering::Relaxed);
+                ctx.app
+                    .metrics
+                    .package_misses
+                    .fetch_add(1, Ordering::Relaxed);
                 "BYPASS"
             } else if coalesced {
-                state
+                ctx.app
                     .metrics
                     .package_coalesced
                     .fetch_add(1, Ordering::Relaxed);
                 "COALESCED"
             } else {
-                state.metrics.package_misses.fetch_add(1, Ordering::Relaxed);
+                ctx.app
+                    .metrics
+                    .package_misses
+                    .fetch_add(1, Ordering::Relaxed);
                 "MISS"
             };
 
@@ -826,8 +994,15 @@ async fn serve_package(
     }
 }
 
-async fn proxy_head_request(state: &AppState, upstream_url: Url) -> Response {
-    let resp = match state.upstream.package_client.head(upstream_url).send().await {
+async fn proxy_head_request(ctx: &IndexHandlerState, upstream_url: Url) -> Response {
+    let resp = match ctx
+        .index
+        .upstream
+        .package_client
+        .head(upstream_url)
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(err) => {
             return (StatusCode::BAD_GATEWAY, format!("upstream HEAD failed: {err}"))
@@ -847,11 +1022,12 @@ async fn proxy_head_request(state: &AppState, upstream_url: Url) -> Response {
 }
 
 async fn proxy_range_request(
-    state: &AppState,
+    ctx: &IndexHandlerState,
     upstream_url: Url,
     range_hdr: HeaderValue,
 ) -> Response {
-    let resp = match state
+    let resp = match ctx
+        .index
         .upstream
         .package_client
         .get(upstream_url)
@@ -876,7 +1052,7 @@ async fn proxy_range_request(
             .header(HEADER_X_CACHE, "BYPASS"),
     );
 
-    let metrics = Arc::clone(&state.metrics);
+    let metrics = Arc::clone(&ctx.app.metrics);
     let stream = resp.bytes_stream().map(move |res| match res {
         Ok(chunk) => {
             metrics
