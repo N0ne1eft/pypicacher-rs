@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,6 +18,16 @@ pub const DEFAULT_INDEX_TTL_SECS: u64 = 60;
 pub const DEFAULT_INDEX_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_READ_TIMEOUT_SECS: u64 = 60;
+
+/// Built-in route names that cannot be used as named index identifiers.
+pub const RESERVED_INDEX_NAMES: &[&str] = &[
+    "default",
+    "simple",
+    "packages",
+    "proxy",
+    "stats",
+    "healthz",
+];
 
 #[derive(Debug, Parser)]
 #[command(
@@ -56,6 +67,10 @@ pub struct CliArgs {
     /// Optional upstream packages base URL mapped to /packages/ (auto-detected for pypi.org)
     #[arg(long, env = "PYPICACHER_UPSTREAM_PACKAGES_URL")]
     pub upstream_packages_url: Option<String>,
+
+    /// Additional named indexes in `name=url` format, mounted at `/<name>/simple/` (repeatable or comma-separated)
+    #[arg(short = 'i', long = "index", env = "PYPICACHER_INDEXES", value_delimiter = ',')]
+    pub indexes: Vec<String>,
 
     /// Additional allowed upstream hosts for proxied package links (comma-separated)
     #[arg(long, env = "PYPICACHER_ALLOWED_UPSTREAM_HOSTS", value_delimiter = ',')]
@@ -104,6 +119,22 @@ pub struct CliArgs {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+struct FileIndexConfig {
+    upstream: Option<String>,
+    upstream_packages_url: Option<String>,
+    allowed_upstream_hosts: Option<Vec<String>>,
+    upstream_proxy: Option<String>,
+    no_proxy: Option<String>,
+    no_system_proxy: Option<bool>,
+    ca_cert: Option<PathBuf>,
+    danger_accept_invalid_certs: Option<bool>,
+    index_ttl: Option<String>,
+    connect_timeout: Option<String>,
+    read_timeout: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct FileConfig {
     listen: Option<SocketAddr>,
     cache_dir: Option<PathBuf>,
@@ -123,6 +154,37 @@ struct FileConfig {
     connect_timeout: Option<String>,
     read_timeout: Option<String>,
     log_level: Option<String>,
+    indexes: BTreeMap<String, FileIndexConfig>,
+}
+
+/// Fully resolved configuration for a single PyPI Simple Repository index.
+#[derive(Debug, Clone)]
+pub struct IndexConfig {
+    pub upstream: Url,
+    pub upstream_packages_url: Option<Url>,
+    pub allowed_upstream_hosts: Vec<String>,
+    pub upstream_proxy: Option<String>,
+    pub no_proxy: Option<String>,
+    pub no_system_proxy: bool,
+    pub ca_cert: Option<PathBuf>,
+    pub danger_accept_invalid_certs: bool,
+    pub index_ttl: Duration,
+    pub connect_timeout: Duration,
+    pub read_timeout: Duration,
+}
+
+impl IndexConfig {
+    /// Returns true if two index configs share identical HTTP client settings and can
+    /// safely share the same `reqwest::Client` connection pool.
+    pub fn has_same_http_client_settings(&self, other: &Self) -> bool {
+        self.upstream_proxy == other.upstream_proxy
+            && self.no_proxy == other.no_proxy
+            && self.no_system_proxy == other.no_system_proxy
+            && self.ca_cert == other.ca_cert
+            && self.danger_accept_invalid_certs == other.danger_accept_invalid_certs
+            && self.connect_timeout == other.connect_timeout
+            && self.read_timeout == other.read_timeout
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +207,8 @@ pub struct Config {
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub log_level: String,
+    /// Additional named indexes mounted at `/<name>/simple/`.
+    pub indexes: BTreeMap<String, IndexConfig>,
 }
 
 impl Config {
@@ -153,7 +217,26 @@ impl Config {
             Some(path) => load_toml_config(path)?,
             None => FileConfig::default(),
         };
+        Self::from_cli_and_file(args, file_cfg)
+    }
 
+    pub fn default_index_config(&self) -> IndexConfig {
+        IndexConfig {
+            upstream: self.upstream.clone(),
+            upstream_packages_url: self.upstream_packages_url.clone(),
+            allowed_upstream_hosts: self.allowed_upstream_hosts.clone(),
+            upstream_proxy: self.upstream_proxy.clone(),
+            no_proxy: self.no_proxy.clone(),
+            no_system_proxy: self.no_system_proxy,
+            ca_cert: self.ca_cert.clone(),
+            danger_accept_invalid_certs: self.danger_accept_invalid_certs,
+            index_ttl: self.index_ttl,
+            connect_timeout: self.connect_timeout,
+            read_timeout: self.read_timeout,
+        }
+    }
+
+    fn from_cli_and_file(args: CliArgs, file_cfg: FileConfig) -> Result<Self> {
         let listen = args
             .listen
             .or(file_cfg.listen)
@@ -209,7 +292,7 @@ impl Config {
             _ => default_packages_url(&upstream),
         };
 
-        let allowed_upstream_hosts = args
+        let allowed_upstream_hosts: Vec<String> = args
             .allowed_upstream_hosts
             .or(file_cfg.allowed_upstream_hosts)
             .unwrap_or_default()
@@ -267,6 +350,122 @@ impl Config {
             .or(file_cfg.log_level)
             .unwrap_or_else(|| "info".to_string());
 
+        // Merge TOML [indexes.<name>] entries with CLI `--index name=url` / PYPICACHER_INDEXES overrides.
+        let mut raw_indexes = file_cfg.indexes;
+        let mut seen_cli_indexes = HashSet::new();
+        for spec in args.indexes {
+            if spec.trim().is_empty() {
+                continue;
+            }
+            let (name, url_raw) = parse_index_spec(&spec)?;
+            if !seen_cli_indexes.insert(name.clone()) {
+                bail!("duplicate --index entry for '{name}'");
+            }
+            raw_indexes.entry(name).or_default().upstream = Some(url_raw);
+        }
+
+        let mut indexes = BTreeMap::new();
+        for (name, file_idx) in raw_indexes {
+            validate_index_name(&name)?;
+
+            let idx_upstream_raw = file_idx.upstream.ok_or_else(|| {
+                anyhow::anyhow!("index '{name}' is missing required 'upstream' URL")
+            })?;
+            let idx_upstream = normalize_base_url(&idx_upstream_raw)
+                .with_context(|| format!("invalid upstream URL for index '{name}': '{idx_upstream_raw}'"))?;
+
+            let idx_packages_url = match file_idx.upstream_packages_url {
+                Some(raw) if !raw.trim().is_empty() => Some(
+                    normalize_base_url(&raw).with_context(|| {
+                        format!("invalid upstream_packages_url for index '{name}': '{raw}'")
+                    })?,
+                ),
+                Some(_) => None,
+                None => default_packages_url(&idx_upstream),
+            };
+
+            let idx_allowed_hosts = match file_idx.allowed_upstream_hosts {
+                Some(hosts) => hosts
+                    .into_iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty())
+                    .collect(),
+                None => allowed_upstream_hosts.clone(),
+            };
+
+            let idx_upstream_proxy = match file_idx.upstream_proxy {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    }
+                }
+                None => upstream_proxy.clone(),
+            };
+
+            let idx_no_proxy = match file_idx.no_proxy {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    }
+                }
+                None => no_proxy.clone(),
+            };
+
+            let idx_no_system_proxy = file_idx.no_system_proxy.unwrap_or(no_system_proxy);
+
+            let idx_ca_cert = match file_idx.ca_cert {
+                Some(path) if path.as_os_str().is_empty() => None,
+                Some(path) => Some(path),
+                None => ca_cert.clone(),
+            };
+
+            let idx_danger_accept_invalid_certs = file_idx
+                .danger_accept_invalid_certs
+                .unwrap_or(danger_accept_invalid_certs);
+
+            let idx_ttl = match file_idx.index_ttl {
+                Some(s) => humantime::parse_duration(&s)
+                    .with_context(|| format!("invalid index_ttl for index '{name}': '{s}'"))?,
+                None => index_ttl,
+            };
+
+            let idx_connect_timeout = match file_idx.connect_timeout {
+                Some(s) => humantime::parse_duration(&s).with_context(|| {
+                    format!("invalid connect_timeout for index '{name}': '{s}'")
+                })?,
+                None => connect_timeout,
+            };
+
+            let idx_read_timeout = match file_idx.read_timeout {
+                Some(s) => humantime::parse_duration(&s)
+                    .with_context(|| format!("invalid read_timeout for index '{name}': '{s}'"))?,
+                None => read_timeout,
+            };
+
+            indexes.insert(
+                name,
+                IndexConfig {
+                    upstream: idx_upstream,
+                    upstream_packages_url: idx_packages_url,
+                    allowed_upstream_hosts: idx_allowed_hosts,
+                    upstream_proxy: idx_upstream_proxy,
+                    no_proxy: idx_no_proxy,
+                    no_system_proxy: idx_no_system_proxy,
+                    ca_cert: idx_ca_cert,
+                    danger_accept_invalid_certs: idx_danger_accept_invalid_certs,
+                    index_ttl: idx_ttl,
+                    connect_timeout: idx_connect_timeout,
+                    read_timeout: idx_read_timeout,
+                },
+            );
+        }
+
         Ok(Self {
             listen,
             cache_dir,
@@ -286,6 +485,7 @@ impl Config {
             connect_timeout,
             read_timeout,
             log_level,
+            indexes,
         })
     }
 }
@@ -295,6 +495,63 @@ fn load_toml_config(path: &Path) -> Result<FileConfig> {
         .with_context(|| format!("failed to read config file {}", path.display()))?;
     toml::from_str(&raw)
         .with_context(|| format!("failed to parse TOML config file {}", path.display()))
+}
+
+/// Parses a CLI/env `--index` specification in `name=url` format.
+pub fn parse_index_spec(spec: &str) -> Result<(String, String)> {
+    let Some((raw_name, raw_url)) = spec.split_once('=') else {
+        bail!("invalid --index specification '{spec}': expected 'name=url' format");
+    };
+    let name = raw_name.trim();
+    let url = raw_url.trim();
+    validate_index_name(name)?;
+    if url.is_empty() {
+        bail!("invalid --index specification '{spec}': missing URL after '='");
+    }
+    Ok((name.to_string(), url.to_string()))
+}
+
+/// Validates a named index identifier used as the first URL path segment (`/<name>/simple/`).
+pub fn validate_index_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 64 {
+        bail!("invalid index name '{name}': must be between 1 and 64 characters");
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        bail!(
+            "invalid index name '{name}': must start with a lowercase ASCII letter or digit"
+        );
+    }
+    if name.ends_with('.') || name.contains("..") {
+        bail!("invalid index name '{name}': must not end with '.' or contain '..'");
+    }
+    if !bytes.iter().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+    }) {
+        bail!(
+            "invalid index name '{name}': only lowercase ASCII letters, digits, '-', '_', and '.' are allowed"
+        );
+    }
+    if RESERVED_INDEX_NAMES.contains(&name) {
+        if name == "default" {
+            bail!(
+                "index name 'default' is reserved; configure the default /simple/ index with top-level 'upstream'"
+            );
+        }
+        bail!(
+            "index name '{name}' is reserved because it conflicts with built-in route '/{name}'"
+        );
+    }
+    Ok(())
+}
+
+/// Returns a display-safe URL string with any embedded password replaced by `***`.
+pub fn redact_url(url: &Url) -> String {
+    let mut redacted = url.clone();
+    if redacted.password().is_some() {
+        let _ = redacted.set_password(Some("***"));
+    }
+    redacted.to_string()
 }
 
 pub fn normalize_base_url(raw: &str) -> Result<Url> {
@@ -404,5 +661,145 @@ mod tests {
             "https://pypi.org/simple/"
         );
         assert!(normalize_base_url("ftp://pypi.org/simple/").is_err());
+    }
+
+    #[test]
+    fn test_validate_index_name() {
+        assert!(validate_index_name("pytorch").is_ok());
+        assert!(validate_index_name("pytorch-cu124").is_ok());
+        assert!(validate_index_name("corp_internal").is_ok());
+        assert!(validate_index_name("cuda12.4").is_ok());
+
+        assert!(validate_index_name("").is_err());
+        assert!(validate_index_name("PyTorch").is_err());
+        assert!(validate_index_name("-leading").is_err());
+        assert!(validate_index_name(".leading").is_err());
+        assert!(validate_index_name("trailing.").is_err());
+        assert!(validate_index_name("bad..dot").is_err());
+        assert!(validate_index_name("bad/slash").is_err());
+        for reserved in RESERVED_INDEX_NAMES {
+            assert!(validate_index_name(reserved).is_err());
+        }
+    }
+
+    #[test]
+    fn test_parse_index_spec() {
+        let (name, url) =
+            parse_index_spec("pytorch=https://download.pytorch.org/whl/cu124/").unwrap();
+        assert_eq!(name, "pytorch");
+        assert_eq!(url, "https://download.pytorch.org/whl/cu124/");
+
+        // Query string containing '=' is preserved intact.
+        let (name, url) =
+            parse_index_spec("corp=https://pypi.corp.lan/simple/?token=abc=def").unwrap();
+        assert_eq!(name, "corp");
+        assert_eq!(url, "https://pypi.corp.lan/simple/?token=abc=def");
+
+        assert!(parse_index_spec("missing-equals").is_err());
+        assert!(parse_index_spec("pytorch=").is_err());
+        assert!(parse_index_spec("simple=https://example.com/simple/").is_err());
+    }
+
+    #[test]
+    fn test_toml_and_cli_multi_index_inheritance_and_overrides() {
+        let toml_str = r#"
+upstream = "https://pypi.org/simple/"
+allowed_upstream_hosts = ["global-mirror.lan"]
+upstream_proxy = "http://global-proxy:3128"
+no_proxy = "localhost"
+index_ttl = "60s"
+connect_timeout = "15s"
+read_timeout = "45s"
+
+[indexes.pytorch]
+upstream = "https://download.pytorch.org/whl/cu121/"
+index_ttl = "5m"
+
+[indexes.internal]
+upstream = "https://pypi.corp.lan/simple"
+upstream_packages_url = "https://files.corp.lan/pkgs"
+allowed_upstream_hosts = ["cdn.corp.lan:8443"]
+upstream_proxy = "none"
+ca_cert = "/etc/ssl/corp.pem"
+danger_accept_invalid_certs = true
+connect_timeout = "10s"
+
+[indexes.testpypi]
+upstream = "https://test.pypi.org/simple/"
+"#;
+
+        let file_cfg: FileConfig = toml::from_str(toml_str).unwrap();
+        let args = CliArgs::parse_from([
+            "pypicacher-rs",
+            "--index",
+            "pytorch=https://download.pytorch.org/whl/cu124/",
+            "--index",
+            "extra=https://extra.example.com/simple",
+        ]);
+        let cfg = Config::from_cli_and_file(args, file_cfg).unwrap();
+
+        assert_eq!(cfg.indexes.len(), 4);
+
+        // CLI overrides pytorch's upstream URL while preserving its TOML index_ttl and inheriting global proxy.
+        let pytorch = &cfg.indexes["pytorch"];
+        assert_eq!(
+            pytorch.upstream.as_str(),
+            "https://download.pytorch.org/whl/cu124/"
+        );
+        assert!(pytorch.upstream_packages_url.is_none());
+        assert_eq!(pytorch.index_ttl, Duration::from_secs(300));
+        assert_eq!(
+            pytorch.upstream_proxy.as_deref(),
+            Some("http://global-proxy:3128")
+        );
+        assert_eq!(pytorch.allowed_upstream_hosts, vec!["global-mirror.lan"]);
+        assert!(pytorch.has_same_http_client_settings(&cfg.default_index_config()));
+
+        // internal overrides proxy/TLS/hosts/packages_url.
+        let internal = &cfg.indexes["internal"];
+        assert_eq!(internal.upstream.as_str(), "https://pypi.corp.lan/simple/");
+        assert_eq!(
+            internal.upstream_packages_url.as_ref().unwrap().as_str(),
+            "https://files.corp.lan/pkgs/"
+        );
+        assert_eq!(internal.allowed_upstream_hosts, vec!["cdn.corp.lan:8443"]);
+        assert_eq!(internal.upstream_proxy.as_deref(), Some("none"));
+        assert_eq!(internal.ca_cert, Some(PathBuf::from("/etc/ssl/corp.pem")));
+        assert!(internal.danger_accept_invalid_certs);
+        assert_eq!(internal.connect_timeout, Duration::from_secs(10));
+        assert_eq!(internal.read_timeout, Duration::from_secs(45));
+        assert!(!internal.has_same_http_client_settings(&cfg.default_index_config()));
+
+        // testpypi auto-detects test-files.pythonhosted.org.
+        let testpypi = &cfg.indexes["testpypi"];
+        assert_eq!(
+            testpypi.upstream_packages_url.as_ref().unwrap().as_str(),
+            "https://test-files.pythonhosted.org/packages/"
+        );
+
+        // extra added via CLI inherits global defaults.
+        let extra = &cfg.indexes["extra"];
+        assert_eq!(extra.upstream.as_str(), "https://extra.example.com/simple/");
+        assert_eq!(extra.index_ttl, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn test_duplicate_cli_index_rejected() {
+        let args = CliArgs::parse_from([
+            "pypicacher-rs",
+            "--index",
+            "foo=https://a.example.com/simple/",
+            "--index",
+            "foo=https://b.example.com/simple/",
+        ]);
+        assert!(Config::from_cli_and_file(args, FileConfig::default()).is_err());
+    }
+
+    #[test]
+    fn test_redact_url() {
+        let u = Url::parse("https://alice:secret@pypi.corp.lan/simple/").unwrap();
+        assert_eq!(redact_url(&u), "https://alice:***@pypi.corp.lan/simple/");
+        let u2 = Url::parse("https://pypi.org/simple/").unwrap();
+        assert_eq!(redact_url(&u2), "https://pypi.org/simple/");
     }
 }
